@@ -1,0 +1,22 @@
+{
+  "title": "F6 toggles mac-nosleep",
+  "rules": [
+    {
+      "description": "F6 toggles no-sleep",
+      "manipulators": [
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "f6",
+            "modifiers": { "optional": ["any"] }
+          },
+          "to": [
+            {
+              "shell_command": "bash \"$HOME/bin/toggle-nosleep-hotkey.sh\""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

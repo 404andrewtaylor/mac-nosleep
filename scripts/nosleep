@@ -1,0 +1,477 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=nosleep-lid-common.sh
+source "${SCRIPT_DIR}/nosleep-lid-common.sh"
+
+LID_FAN_SCRIPT="${SCRIPT_DIR}/nosleep-lid-fan.sh"
+SELF="${SCRIPT_DIR}/nosleep"
+NOSLEEP_REQUIRE_AC_OVERRIDE=""
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  nosleep on [--ac-only|--allow-battery-closed] [--for 2h|90m] [--until 23:30]
+  nosleep off
+  nosleep toggle
+  nosleep status
+  nosleep doctor
+  nosleep run -- <command>
+  nosleep logs
+  nosleep config
+  nosleep uninstall
+
+Examples:
+  nosleep on --for 2h
+  nosleep on --until 23:30
+  nosleep run -- make -j10
+USAGE
+}
+
+die() {
+  echo "nosleep: $*" >&2
+  exit 1
+}
+
+format_epoch() {
+  local epoch="${1:-}"
+  if [[ -z "${epoch}" ]]; then
+    echo ""
+    return 0
+  fi
+  date -r "${epoch}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${epoch}"
+}
+
+parse_duration() {
+  local raw="$1"
+  case "${raw}" in
+    *h)
+      [[ "${raw%h}" =~ ^[0-9]+$ ]] || return 1
+      echo $(( ${raw%h} * 3600 ))
+      ;;
+    *m)
+      [[ "${raw%m}" =~ ^[0-9]+$ ]] || return 1
+      echo $(( ${raw%m} * 60 ))
+      ;;
+    *s)
+      [[ "${raw%s}" =~ ^[0-9]+$ ]] || return 1
+      echo "${raw%s}"
+      ;;
+    ''|*[!0-9]*)
+      return 1
+      ;;
+    *) echo "${raw}" ;;
+  esac
+}
+
+parse_until() {
+  local raw="$1"
+  local today now target tomorrow
+  today="$(date '+%Y-%m-%d')"
+  now="$(date '+%s')"
+  target="$(date -j -f '%Y-%m-%d %H:%M' "${today} ${raw}" '+%s' 2>/dev/null || true)"
+  [[ -n "${target}" ]] || return 1
+  if (( target <= now )); then
+    tomorrow="$(date -v+1d '+%Y-%m-%d')"
+    target="$(date -j -f '%Y-%m-%d %H:%M' "${tomorrow} ${raw}" '+%s')"
+  fi
+  echo $(( target - now ))
+}
+
+cancel_timer() {
+  if [[ -f "${TIMER_PID_FILE}" ]]; then
+    local pid
+    pid="$(cat "${TIMER_PID_FILE}")"
+    if [[ -n "${pid}" && "${pid}" != "$$" ]]; then
+      kill "${pid}" >/dev/null 2>&1 || true
+    fi
+    rm -f "${TIMER_PID_FILE}"
+  fi
+}
+
+start_timer() {
+  local seconds="$1"
+  (( seconds > 0 )) || die "timer duration must be positive"
+  cancel_timer
+  nohup bash -c 'sleep "$1"; shift; exec "$@"' bash "${seconds}" "${SELF}" off --expired >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "${TIMER_PID_FILE}"
+  log "timer started for ${seconds}s"
+}
+
+enable_nosleep() {
+  local mode="${1:-manual}"
+  local seconds="${2:-}"
+  local expires_at=""
+
+  load_config
+  if [[ -n "${NOSLEEP_REQUIRE_AC_OVERRIDE}" ]]; then
+    REQUIRE_AC_WHEN_CLOSED="${NOSLEEP_REQUIRE_AC_OVERRIDE}"
+  fi
+  require_sudoers
+
+  if [[ "${mode}" == "manual" ]]; then
+    cancel_timer
+  fi
+
+  if ! nosleep_enabled; then
+    save_pmset_snapshot
+  else
+    log "nosleep already enabled; preserving existing pmset snapshot"
+  fi
+
+  set_pmset_nosleep
+  if ! bash "${LID_FAN_SCRIPT}" start; then
+    restore_pmset_snapshot || true
+    clear_state
+    record_event "enable_failed" "watcher_start_failed"
+    notify "NoSleep failed" "Could not start closed-lid watcher; settings restored"
+    return 1
+  fi
+
+  if [[ -n "${seconds}" ]]; then
+    expires_at=$(( $(date '+%s') + seconds ))
+    start_timer "${seconds}"
+    mode="timed"
+  fi
+
+  write_state "${mode}" "${expires_at}"
+  record_event "enabled" "mode=${mode}"
+  notify "NoSleep enabled" "Sleep prevention active"
+
+  if [[ "${QUIET:-}" == "1" ]]; then
+    echo "NOSLEEP:ON"
+  else
+    echo "NoSleep mode enabled."
+    if [[ -n "${expires_at}" ]]; then
+      echo "Expires: $(format_epoch "${expires_at}")"
+    fi
+  fi
+}
+
+disable_nosleep() {
+  local reason="${1:-disabled}"
+
+  load_config
+  require_sudoers
+  cancel_timer
+  bash "${LID_FAN_SCRIPT}" stop || true
+  restore_pmset_snapshot
+  clear_state
+  record_event "${reason}"
+
+  case "${reason}" in
+    expired)
+      notify "NoSleep expired" "Timed mode restored sleep, fans, and brightness"
+      ;;
+    failsafe_ac_removed)
+      notify "NoSleep disabled" "AC removed while lid was closed"
+      ;;
+    *)
+      notify "NoSleep disabled" "Sleep settings, fans, and brightness restored"
+      ;;
+  esac
+
+  if [[ "${QUIET:-}" == "1" ]]; then
+    echo "NOSLEEP:OFF"
+  else
+    echo "NoSleep mode disabled."
+  fi
+}
+
+toggle_nosleep() {
+  if nosleep_enabled; then
+    disable_nosleep "disabled"
+  else
+    enable_nosleep "manual"
+  fi
+}
+
+print_status() {
+  load_config
+  local on disablesleep watcher lid power battery backend fan bright event expires mode power_display battery_display
+  if nosleep_enabled; then on="ON"; else on="OFF"; fi
+  disablesleep="$(pmset -g 2>/dev/null | awk '/SleepDisabled/ {print $2; exit}')"
+  [[ -n "${disablesleep}" ]] || disablesleep="0"
+  if watcher_running; then watcher="running"; else watcher="not running"; fi
+  lid="$(lid_state)"
+  power="$(power_source)"
+  [[ -n "${power}" ]] || power="unknown"
+  case "${power}" in
+    "AC Power") power_display="AC" ;;
+    "Battery Power") power_display="Battery" ;;
+    *) power_display="${power}" ;;
+  esac
+  battery="$(battery_percent)"
+  [[ -n "${battery}" ]] || battery="unknown"
+  if [[ "${battery}" == "unknown" ]]; then
+    battery_display="unknown"
+  else
+    battery_display="${battery}%"
+  fi
+  backend="$(fan_backend)"
+  fan="$(fan_state)"
+  bright="$(brightness_status)"
+  event="none"
+  [[ -f "${LAST_EVENT_FILE}" ]] && event="$(cat "${LAST_EVENT_FILE}")"
+  mode=""
+  expires=""
+  if [[ -f "${STATE_FILE}" ]]; then
+    # shellcheck source=/dev/null
+    source "${STATE_FILE}"
+    mode="${MODE:-}"
+    expires="${EXPIRES_AT:-}"
+  fi
+
+  echo "NoSleep: ${on}"
+  echo "pmset disablesleep: ${disablesleep}"
+  echo "Watcher: ${watcher}"
+  echo "Lid: ${lid}"
+  echo "Power: ${power_display}"
+  echo "Battery: ${battery_display}"
+  echo "Fan backend: ${backend}"
+  echo "Fan state: ${fan}"
+  echo "Brightness: ${bright}"
+  echo "Last event: ${event}"
+  [[ -n "${mode}" ]] && echo "Mode: ${mode}"
+  [[ -n "${expires}" ]] && echo "Expires: $(format_epoch "${expires}")"
+  echo "Config: ${CONFIG_FILE}"
+  echo "Log: ${LOG_FILE}"
+}
+
+doctor_line() {
+  local level="$1"
+  local message="$2"
+  printf '[%s] %s\n' "${level}" "${message}"
+}
+
+sudoers_valid() {
+  [[ -f "${SUDOERS_FILE}" ]] || return 1
+  sudo -n visudo -cf "${SUDOERS_FILE}" >/dev/null 2>&1 || return 1
+  grep -q "TOGGLE_NOSLEEP_PMSET" "${SUDOERS_FILE}" || return 1
+  grep -q "NOPASSWD: TOGGLE_NOSLEEP_PMSET" "${SUDOERS_FILE}" || return 1
+}
+
+run_doctor() {
+  load_config
+  local failed=0
+
+  if command -v pmset >/dev/null 2>&1; then
+    doctor_line OK "pmset available"
+  else
+    doctor_line FAIL "pmset missing"
+    failed=1
+  fi
+
+  if sudoers_valid; then
+    doctor_line OK "sudoers rule valid"
+  elif [[ -f "${SUDOERS_FILE}" ]]; then
+    doctor_line FAIL "sudoers rule present but invalid"
+    failed=1
+  else
+    doctor_line WARN "sudoers rule not installed; F6/toggle will ask or fail"
+  fi
+
+  if [[ -x "${SELF}" && -x "${LID_FAN_SCRIPT}" && -x "${SCRIPT_DIR}/nosleep-lid-fan-watcher.sh" ]]; then
+    doctor_line OK "scripts executable"
+  else
+    doctor_line FAIL "one or more installed scripts are not executable"
+    failed=1
+  fi
+
+  if [[ -d "${HOME}/Library/LaunchAgents" || -w "${HOME}/Library" ]]; then
+    doctor_line OK "LaunchAgent location writable/loadable"
+  else
+    doctor_line FAIL "LaunchAgent location is not writable"
+    failed=1
+  fi
+
+  if [[ -d "/Applications/Hammerspoon.app" ]]; then
+    if [[ -f "${HOME}/.hammerspoon/nosleep.lua" ]]; then
+      doctor_line OK "Hammerspoon module present"
+    else
+      doctor_line WARN "Hammerspoon installed but module missing"
+    fi
+  else
+    doctor_line WARN "Hammerspoon not installed; hotkey/menu disabled"
+  fi
+
+  if bool_true "${ENABLE_FAN_CONTROL}"; then
+    if [[ -d "/Applications/${MACS_FAN_APP}.app" ]]; then
+      doctor_line OK "Macs Fan Control installed"
+    else
+      doctor_line WARN "Macs Fan Control not installed; fan control disabled"
+    fi
+  else
+    doctor_line OK "fan control disabled by config"
+  fi
+
+  if ! bool_true "${DIM_ON_CLOSE}"; then
+    doctor_line OK "brightness dimming disabled by config"
+  elif [[ -x "${BRIGHTNESS_BIN}" ]]; then
+    doctor_line OK "brightness CLI installed"
+  else
+    doctor_line FAIL "brightness CLI missing"
+    failed=1
+  fi
+
+  if ioreg -r -k AppleClamshellState -d 1 >/dev/null 2>&1; then
+    doctor_line OK "ioreg lid detection works"
+  else
+    doctor_line FAIL "ioreg lid detection failed"
+    failed=1
+  fi
+
+  if [[ -w "${STATE_DIR}" || ( ! -e "${STATE_DIR}" && -w "${HOME}/.config" ) ]]; then
+    doctor_line OK "config/log directory writable"
+  else
+    doctor_line FAIL "config/log directory not writable"
+    failed=1
+  fi
+
+  return "${failed}"
+}
+
+run_bound_command() {
+  [[ "${1:-}" == "--" ]] || die "usage: nosleep run -- <command>"
+  shift
+  [[ $# -gt 0 ]] || die "missing command after --"
+
+  local was_on=0
+  if nosleep_enabled; then
+    was_on=1
+  fi
+
+  cleanup() {
+    local exit_code=$?
+    if [[ "${was_on}" == "0" ]]; then
+      disable_nosleep "run_completed" || true
+    else
+      log "run command completed; leaving pre-existing NoSleep state on"
+    fi
+    exit "${exit_code}"
+  }
+  trap cleanup EXIT INT TERM
+
+  if [[ "${was_on}" == "0" ]]; then
+    enable_nosleep "run"
+  fi
+
+  "$@"
+}
+
+show_logs() {
+  ensure_state_dir
+  if [[ -f "${LOG_FILE}" ]]; then
+    tail -n 80 "${LOG_FILE}"
+  else
+    echo "No log yet: ${LOG_FILE}"
+  fi
+}
+
+show_config() {
+  load_config
+  echo "Config: ${CONFIG_FILE}"
+  echo
+  cat "${CONFIG_FILE}"
+}
+
+uninstall_nosleep() {
+  echo "Disabling NoSleep before uninstall..."
+  disable_nosleep "uninstall" || true
+  launchctl bootout "gui/$(id -u)/${LAUNCH_LABEL}" 2>/dev/null || true
+  rm -f "${LAUNCH_AGENT_PATH}"
+  sudo rm -f "${SUDOERS_FILE}"
+  rm -f "${HOME}/bin/nosleep" \
+    "${HOME}/bin/toggle-nosleep.sh" \
+    "${HOME}/bin/toggle-nosleep-hotkey.sh" \
+    "${HOME}/bin/nosleep-lid-fan.sh" \
+    "${HOME}/bin/nosleep-lid-fan-watcher.sh" \
+    "${HOME}/bin/nosleep-lid-common.sh" \
+    "${HOME}/bin/install-nosleep-sudoers.sh" \
+    "${BRIGHTNESS_BIN}"
+
+  if [[ -f "${HOME}/.hammerspoon/init.lua" ]]; then
+    perl -0pi -e 's/\n?# mac-nosleep\nrequire\("nosleep"\)\n?/\n/g' "${HOME}/.hammerspoon/init.lua"
+  fi
+  rm -f "${HOME}/.hammerspoon/nosleep.lua"
+
+  printf 'Remove user config/logs too? [y/N] '
+  read -r answer
+  case "${answer}" in
+    y|Y|yes|YES) rm -rf "${STATE_DIR}" ;;
+  esac
+  echo "NoSleep uninstalled."
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "${cmd}" in
+  on)
+    load_config
+    seconds=""
+    mode="manual"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --ac-only)
+          NOSLEEP_REQUIRE_AC_OVERRIDE=true
+          ;;
+        --allow-battery-closed)
+          NOSLEEP_REQUIRE_AC_OVERRIDE=false
+          ;;
+        --for)
+          shift
+          seconds="$(parse_duration "${1:-}")" || die "invalid duration"
+          mode="timed"
+          ;;
+        --until)
+          shift
+          seconds="$(parse_until "${1:-}")" || die "invalid --until time; use HH:MM"
+          mode="timed"
+          ;;
+        *)
+          die "unknown option for on: $1"
+          ;;
+      esac
+      shift
+    done
+    enable_nosleep "${mode}" "${seconds}"
+    ;;
+  off)
+    reason="disabled"
+    if [[ "${1:-}" == "--expired" ]]; then
+      reason="expired"
+    elif [[ "${1:-}" == "--failsafe" ]]; then
+      reason="failsafe_ac_removed"
+    fi
+    disable_nosleep "${reason}"
+    ;;
+  toggle)
+    toggle_nosleep
+    ;;
+  status)
+    print_status
+    ;;
+  doctor)
+    run_doctor
+    ;;
+  run)
+    run_bound_command "$@"
+    ;;
+  logs)
+    show_logs
+    ;;
+  config)
+    show_config
+    ;;
+  uninstall)
+    uninstall_nosleep
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    die "unknown command: ${cmd}"
+    ;;
+esac
